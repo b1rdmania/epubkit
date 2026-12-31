@@ -230,6 +230,8 @@ def _resolve_reference(ref: str, rename_map: dict, base: str = '.') -> str:
     if not new_path:
         return ref
     relative = Path(os.path.relpath(new_path, base)).as_posix()
+    if ':' in relative.partition('/')[0]:
+        relative = './' + relative  # A bare first segment could be a URL scheme.
     return parts._replace(path=quote(relative, safe='/:@')).geturl()
 
 

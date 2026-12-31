@@ -16,6 +16,7 @@ from lxml import etree
 from PIL import Image, ImageDraw
 
 from epub_processor import process_epub, ProcessingOptions
+from epub_structure import update_css_references, update_xhtml_references
 
 CONTAINER = ('<?xml version="1.0"?><container version="1.0" '
              'xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
@@ -181,6 +182,55 @@ def test_colliding_image_names(tmp_path, reverse, occupied):
         assert sources == ['../' + refs['plate'] + '#panel', '../' + refs['icon']]
         assert '../' + refs['cover'] in chapter.find('{*}body').get('style')
         assert '../' + refs['cover'] in z.read('OEBPS/Styles/style.css').decode()
+
+
+def test_generated_cover_is_not_redirected_to_a_split_page(tmp_path):
+    src, dst = tmp_path / 'in.epub', tmp_path / 'out.epub'
+    # The portrait occupies the default cover name. Splitting the spread
+    # frees the next candidate, but its old references still need rewriting.
+    portrait = 'images/cover_generated.jpg'
+    spread = 'images/cover_generated_2.jpg'
+    opf = etree.fromstring(OPF.encode())
+    item = opf.find('.//{*}item[@id="cover"]')
+    item.attrib.clear()
+    item.attrib.update({'id': 'portrait', 'href': portrait, 'media-type': 'image/jpeg'})
+    opf.find('.//{*}item[@id="img1"]').set('href', spread)
+    with zipfile.ZipFile(src, 'w') as z:
+        z.writestr('mimetype', 'application/epub+zip')
+        z.writestr('META-INF/container.xml', CONTAINER)
+        z.writestr('OEBPS/content.opf', etree.tostring(opf))
+        z.writestr('OEBPS/nav.xhtml', NAV)
+        z.writestr('OEBPS/ch1.xhtml', CH1.replace('plate.jpg', spread))
+        z.writestr('OEBPS/style.css', CSS)
+        for name, size in [(portrait, (24, 36)), (spread, (160, 60))]:
+            data = BytesIO()
+            Image.new('RGB', size, 'black').save(data, 'JPEG')
+            z.writestr('OEBPS/' + name, data.getvalue())
+
+    report = process_epub(str(src), str(dst), ProcessingOptions(light_novel_mode=True))
+    assert report.success, report.error
+    assert report.cover_generated
+    with zipfile.ZipFile(dst) as z:
+        opf = etree.fromstring(z.read('OEBPS/content.opf'))
+        refs = {item.get('id'): item.get('href') for item in opf.find('{*}manifest')}
+        chapter = etree.fromstring(z.read('OEBPS/ch1.xhtml'))
+        assert chapter.find('.//{*}img').get('src') == refs['img1']
+        for key, size in [('cover-image-generated', (480, 800)), ('img1', (80, 60)),
+                          ('portrait', (24, 36))]:
+            with Image.open(BytesIO(z.read('OEBPS/' + refs[key]))) as image:
+                assert image.size == size
+
+
+def test_colon_in_local_image_name_stays_relative(tmp_path):
+    chapter, css = tmp_path / 'ch.xhtml', tmp_path / 'style.css'
+    external = 'https://example.org/x:y.png'
+    chapter.write_text(f'<html><img src="./x:y.png?size=2#panel"/><img src="{external}"/></html>')
+    css.write_text(f'body {{ background: url(./x:y.png), url({external}); }}')
+    renames = {'Images/x:y.png': 'Images/x:y.jpg'}
+    update_xhtml_references(str(chapter), renames, 'Images')
+    update_css_references(str(css), renames, 'Images')
+    assert etree.parse(str(chapter)).xpath('//img/@src') == ['./x:y.jpg?size=2#panel', external]
+    assert css.read_text() == f'body {{ background: url(./x:y.jpg), url({external}); }}'
 
 
 def test_pipeline_keeps_text_intact():

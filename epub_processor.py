@@ -257,6 +257,7 @@ def process_epub(input_path: str, output_path: str,
         report.svg_covers_fixed = fix_svg_covers(work_dir, opf_path)
 
         # Step 9: Generate missing cover (64%)
+        cover_href = None
         if options.generate_missing_cover:
             _progress(64, "Checking cover...")
             opf_tree = etree.parse(opf_path)
@@ -283,10 +284,7 @@ def process_epub(input_path: str, output_path: str,
                 with open(cover_path, 'wb') as f:
                     f.write(cover_bytes)
 
-                # Add to OPF
                 cover_href = os.path.relpath(cover_path, opf_dir)
-                add_image_to_opf(opf_path, cover_href, 'cover-image-generated')
-                report.cover_generated = True
 
         # Step 10: Update references (68%)
         _progress(68, "Updating references...")
@@ -305,6 +303,12 @@ def process_epub(input_path: str, output_path: str,
                 if os.path.exists(css_path):
                     base = os.path.relpath(Path(css_path).parent, opf_dir)
                     update_css_references(css_path, rename_map, base)
+
+        # A split spread may have freed the new cover's filename. Only
+        # references from the original book should follow that rename.
+        if cover_href is not None:
+            add_image_to_opf(opf_path, cover_href, 'cover-image-generated')
+            report.cover_generated = True
 
         # Step 11: Repair HTML + strip unnecessary attributes (70%)
         _progress(70, "Repairing HTML...")
