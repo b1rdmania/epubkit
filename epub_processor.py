@@ -133,6 +133,16 @@ class ProcessingReport:
 ProgressCallback = Callable[[int, str], None]
 
 
+def _available_image_path(preferred: Path) -> Path:
+    """Keep existing files, including inputs still waiting to be processed."""
+    candidate = preferred
+    suffix = 2
+    while candidate.exists():
+        candidate = preferred.with_name(f'{preferred.stem}_{suffix}{preferred.suffix}')
+        suffix += 1
+    return candidate
+
+
 def process_epub(input_path: str, output_path: str,
                  options: ProcessingOptions = None,
                  progress: ProgressCallback = None) -> ProcessingReport:
@@ -225,19 +235,20 @@ def process_epub(input_path: str, output_path: str,
                     detail_key = result.details.split(',')[0].strip() if result.details else 'processed'
                     report.image_formats[detail_key] = report.image_formats.get(detail_key, 0) + 1
 
-                    # Write new file
-                    new_path = Path(img_path).parent / result.new_filename
-                    with open(str(new_path), 'wb') as f:
-                        f.write(result.output_bytes)
+                    # Only the original JPEG may be overwritten in place.
+                    source = Path(img_path)
+                    new_path = source.with_name(result.new_filename)
+                    if new_path != source:
+                        new_path = _available_image_path(new_path)
+                    new_path.write_bytes(result.output_bytes)
 
                     # Remove old file if name changed
-                    if result.new_filename != Path(img_path).name:
-                        if os.path.exists(img_path):
-                            os.unlink(img_path)
+                    if new_path != source:
+                        source.unlink(missing_ok=True)
 
                     # Track for reference updates
                     old_rel = os.path.relpath(img_path, Path(opf_path).parent)
-                    processed_images[old_rel] = result.new_filename
+                    processed_images[old_rel] = new_path.name
 
                     report.image_details.append(result.details)
 
@@ -268,7 +279,7 @@ def process_epub(input_path: str, output_path: str,
                         images_dir = os.path.join(opf_dir, 'images')
                         os.makedirs(images_dir, exist_ok=True)
 
-                cover_path = os.path.join(images_dir, 'cover_generated.jpg')
+                cover_path = _available_image_path(Path(images_dir) / 'cover_generated.jpg')
                 with open(cover_path, 'wb') as f:
                     f.write(cover_bytes)
 
@@ -284,13 +295,16 @@ def process_epub(input_path: str, output_path: str,
             {k: v for k, v in processed_images.items()}
         )
         if rename_map:
+            opf_dir = Path(opf_path).parent
             update_opf(opf_path, rename_map)
             for xhtml_path in content_files['xhtml']:
                 if os.path.exists(xhtml_path):
-                    update_xhtml_references(xhtml_path, rename_map)
+                    base = os.path.relpath(Path(xhtml_path).parent, opf_dir)
+                    update_xhtml_references(xhtml_path, rename_map, base)
             for css_path in content_files['css']:
                 if os.path.exists(css_path):
-                    update_css_references(css_path, rename_map)
+                    base = os.path.relpath(Path(css_path).parent, opf_dir)
+                    update_css_references(css_path, rename_map, base)
 
         # Step 11: Repair HTML + strip unnecessary attributes (70%)
         _progress(70, "Repairing HTML...")
