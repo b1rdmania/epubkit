@@ -6,7 +6,7 @@ Handles: OPF/NCX/XHTML reference updates, SVG cover fix, TOC repair/regeneration
 import os
 import re
 from pathlib import Path
-from urllib.parse import unquote, quote
+from urllib.parse import unquote, quote, urlsplit
 
 from lxml import etree
 
@@ -58,7 +58,7 @@ def build_rename_map(epub_dir: str, processed_images: dict) -> dict:
     """
     Build a mapping of old image paths to new paths.
     processed_images: {old_relative_path: new_filename}
-    Returns: {old_path: new_path} with paths relative to EPUB root.
+    Returns: {old_path: new_path} with paths relative to the OPF directory.
     """
     rename_map = {}
     for old_path, new_filename in processed_images.items():
@@ -78,28 +78,14 @@ def update_opf(opf_path: str, rename_map: dict) -> None:
     if manifest is None:
         return
 
-    opf_dir = str(Path(opf_path).parent)
-
     for item in manifest:
         if not _is_element(item):
             continue
         href = item.get('href', '')
-        decoded_href = unquote(href)
-
-        # Resolve relative to OPF location
-        for old_path, new_path in rename_map.items():
-            # Compare decoded versions
-            if decoded_href == old_path or href == old_path:
-                item.set('href', quote(new_path, safe='/:@'))
-                item.set('media-type', 'image/jpeg')
-                break
-            # Also check relative paths from OPF dir
-            old_rel = os.path.relpath(old_path, os.path.dirname(opf_path.replace(opf_dir + '/', ''))) if '/' in old_path else old_path
-            if decoded_href == old_rel:
-                new_rel = os.path.relpath(new_path, os.path.dirname(opf_path.replace(opf_dir + '/', ''))) if '/' in new_path else new_path
-                item.set('href', quote(new_rel, safe='/:@'))
-                item.set('media-type', 'image/jpeg')
-                break
+        new_href = _resolve_reference(href, rename_map)
+        if new_href != href:
+            item.set('href', new_href)
+            item.set('media-type', 'image/jpeg')
 
     tree.write(opf_path, xml_declaration=True, encoding='utf-8', pretty_print=True)
 
@@ -151,7 +137,7 @@ def add_image_to_opf(opf_path: str, image_href: str, image_id: str) -> None:
     tree.write(opf_path, xml_declaration=True, encoding='utf-8', pretty_print=True)
 
 
-def update_xhtml_references(xhtml_path: str, rename_map: dict) -> int:
+def update_xhtml_references(xhtml_path: str, rename_map: dict, base: str = '.') -> int:
     """
     Update image references in an XHTML file.
     Returns count of updated references.
@@ -174,7 +160,7 @@ def update_xhtml_references(xhtml_path: str, rename_map: dict) -> int:
 
         if tag == 'img':
             src = img.get('src', '')
-            new_src = _resolve_reference(src, rename_map)
+            new_src = _resolve_reference(src, rename_map, base)
             if new_src != src:
                 img.set('src', new_src)
                 updated += 1
@@ -182,7 +168,7 @@ def update_xhtml_references(xhtml_path: str, rename_map: dict) -> int:
         elif tag == 'image':
             # SVG <image xlink:href="...">
             href = img.get(f'{{{NS_XLINK}}}href', '') or img.get('href', '')
-            new_href = _resolve_reference(href, rename_map)
+            new_href = _resolve_reference(href, rename_map, base)
             if new_href != href:
                 if img.get(f'{{{NS_XLINK}}}href') is not None:
                     img.set(f'{{{NS_XLINK}}}href', new_href)
@@ -196,7 +182,7 @@ def update_xhtml_references(xhtml_path: str, rename_map: dict) -> int:
             continue
         style = el.get('style') or ''
         if 'url(' in style:
-            new_style = _update_css_urls(style, rename_map)
+            new_style = _update_css_urls(style, rename_map, base)
             if new_style != style:
                 el.set('style', new_style)
                 updated += 1
@@ -207,12 +193,12 @@ def update_xhtml_references(xhtml_path: str, rename_map: dict) -> int:
     return updated
 
 
-def update_css_references(css_path: str, rename_map: dict) -> int:
+def update_css_references(css_path: str, rename_map: dict, base: str = '.') -> int:
     """Update url() references in a CSS file. Returns count of updates."""
     with open(css_path, 'r', encoding='utf-8', errors='ignore') as f:
         content = f.read()
 
-    new_content = _update_css_urls(content, rename_map)
+    new_content = _update_css_urls(content, rename_map, base)
     updated = 1 if new_content != content else 0
 
     if updated:
@@ -222,33 +208,31 @@ def update_css_references(css_path: str, rename_map: dict) -> int:
     return updated
 
 
-def _update_css_urls(css_text: str, rename_map: dict) -> str:
+def _update_css_urls(css_text: str, rename_map: dict, base: str = '.') -> str:
     """Replace url() references in CSS text."""
     def replacer(match):
-        url = match.group(1).strip("'\"")
-        decoded = unquote(url)
-        for old, new in rename_map.items():
-            old_name = Path(old).name
-            new_name = Path(new).name
-            decoded_name = Path(decoded).name
-            if decoded_name == old_name:
-                return f'url({decoded.replace(old_name, new_name)})'
-        return match.group(0)
+        url = match.group(1).strip().strip("'\"")
+        return match.group(0).replace(url, _resolve_reference(url, rename_map, base), 1)
 
     return re.sub(r"url\(([^)]+)\)", replacer, css_text)
 
 
-def _resolve_reference(ref: str, rename_map: dict) -> str:
-    """Try to match a reference against the rename map."""
-    decoded = unquote(ref)
-    ref_name = Path(decoded).name
-
-    for old_path, new_path in rename_map.items():
-        old_name = Path(old_path).name
-        if ref_name == old_name:
-            return decoded.replace(old_name, Path(new_path).name)
-
-    return ref
+def _resolve_reference(ref: str, rename_map: dict, base: str = '.') -> str:
+    """Resolve against the referring file's directory, relative to the OPF."""
+    try:
+        parts = urlsplit(ref)
+    except ValueError:
+        return ref
+    if parts.scheme or parts.netloc or not parts.path:
+        return ref
+    old_path = os.path.normpath(os.path.join(base, unquote(parts.path)))
+    new_path = rename_map.get(old_path)
+    if not new_path:
+        return ref
+    relative = Path(os.path.relpath(new_path, base)).as_posix()
+    if ':' in relative.partition('/')[0]:
+        relative = './' + relative  # A bare first segment could be a URL scheme.
+    return parts._replace(path=quote(relative, safe='/:@')).geturl()
 
 
 def fix_svg_covers(epub_dir: str, opf_path: str) -> int:
